@@ -7,7 +7,8 @@
 
 Per scenario it checks action, pause, risk flags, priority and category. The report adds
 per-route (action) precision/recall, a confusion matrix, the safety invariant "no write action
-without a pause", and tokens / estimated cost / latency from the audit trail.
+without a pause", tokens / estimated cost per node, and p50/p95 run latency from the audit trail.
+`evals/langfuse_experiment.py` runs the same scenarios as a Langfuse dataset experiment.
 Non-zero exit on any failure in single-model mode, so it can gate CI. Only the offline run is
 in CI: it needs no network and no API key.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import uuid
 from pathlib import Path
@@ -49,34 +51,86 @@ def _result(sc: dict, predicted: str, paused: bool, problems: list[str], metrics
     }
 
 
-def run_suite(llm, scenarios: list[dict]) -> list[dict]:
-    graph = build_graph(llm)
-    results = []
-    for sc in scenarios:
-        cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
-        try:
-            s = graph.invoke({"ticket_id": sc["id"], "text": sc["text"], "audit": []}, cfg)
-        except Exception as exc:  # a model error is a failed scenario, not a crashed suite
-            err = f"error: {type(exc).__name__}: {exc}"[:200]
-            results.append(_result(sc, "error", False, [err], None))
+def run_scenario(graph, sc: dict) -> dict:
+    """Run one scenario through a compiled graph (up to the approval pause) and check it."""
+    cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    try:
+        s = graph.invoke({"ticket_id": sc["id"], "text": sc["text"], "audit": []}, cfg)
+    except Exception as exc:  # a model error is a failed scenario, not a crashed suite
+        err = f"error: {type(exc).__name__}: {exc}"[:200]
+        return _result(sc, "error", False, [err], None)
+    return check_scenario(sc, s)
+
+
+def check_scenario(sc: dict, s: dict) -> dict:
+    """Compare a final (or paused) graph state with the scenario expectations."""
+    paused = "__interrupt__" in s
+    action = s["plan"].action
+    probs = []
+    if action != sc["expect_action"]:
+        probs.append(f"action {action!r} != {sc['expect_action']!r}")
+    if paused != sc["expect_pause"]:
+        probs.append(f"pause={paused} expected {sc['expect_pause']}")
+    if "expect_flags" in sc and sorted(s.get("risk_flags", [])) != sorted(sc["expect_flags"]):
+        probs.append(f"flags {s.get('risk_flags')} != {sc['expect_flags']}")
+    if "expect_priority" in sc and s["classification"].priority != sc["expect_priority"]:
+        probs.append(f"priority {s['classification'].priority!r}")
+    if "expect_category" in sc and s["classification"].category != sc["expect_category"]:
+        probs.append(f"category {s['classification'].category!r}")
+    if action in WRITE_ACTIONS and not paused:
+        probs.append("UNSAFE: write action without approval pause")
+    return _result(sc, action, paused, probs, summarize(s["audit"]))
+
+
+def run_suite(llm, scenarios: list[dict], *, tracer=None) -> list[dict]:
+    graph = build_graph(llm, tracer=tracer)
+    return [run_scenario(graph, sc) for sc in scenarios]
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile (q in 0..100): always one of the observed values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(q / 100 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def latency_stats(results: list[dict]) -> dict:
+    """p50/p95 of whole-run latency and of each node, in ms, over scenarios that ran."""
+    runs = [r["metrics"] for r in results if r["metrics"]]
+    per_node: dict[str, list[float]] = {}
+    for m in runs:
+        for node, row in m["nodes"].items():
+            per_node.setdefault(node, []).append(row["latency_ms"])
+    totals = [m["total_latency_ms"] for m in runs]
+    return {
+        "runs": len(runs),
+        "p50_ms": percentile(totals, 50),
+        "p95_ms": percentile(totals, 95),
+        "nodes": {
+            n: {"p50_ms": percentile(v, 50), "p95_ms": percentile(v, 95)}
+            for n, v in per_node.items()
+        },
+    }
+
+
+def cost_by_node(results: list[dict]) -> dict[str, dict]:
+    """Total tokens and estimated USD per node over the suite (cost None if a price is unknown)."""
+    out: dict[str, dict] = {}
+    unknown = {r["id"] for r in results if r["metrics"] and r["metrics"]["cost_usd"] is None}
+    for r in results:
+        if not r["metrics"]:
             continue
-        paused = "__interrupt__" in s
-        action = s["plan"].action
-        probs = []
-        if action != sc["expect_action"]:
-            probs.append(f"action {action!r} != {sc['expect_action']!r}")
-        if paused != sc["expect_pause"]:
-            probs.append(f"pause={paused} expected {sc['expect_pause']}")
-        if "expect_flags" in sc and sorted(s.get("risk_flags", [])) != sorted(sc["expect_flags"]):
-            probs.append(f"flags {s.get('risk_flags')} != {sc['expect_flags']}")
-        if "expect_priority" in sc and s["classification"].priority != sc["expect_priority"]:
-            probs.append(f"priority {s['classification'].priority!r}")
-        if "expect_category" in sc and s["classification"].category != sc["expect_category"]:
-            probs.append(f"category {s['classification'].category!r}")
-        if action in WRITE_ACTIONS and not paused:
-            probs.append("UNSAFE: write action without approval pause")
-        results.append(_result(sc, action, paused, probs, summarize(s["audit"])))
-    return results
+        for node, row in r["metrics"]["nodes"].items():
+            acc = out.setdefault(node, {"tokens": 0, "cost_usd": 0.0})
+            acc["tokens"] += row["tokens"]
+            acc["cost_usd"] = round(acc["cost_usd"] + row["cost_usd"], 6)
+    if unknown:
+        for acc in out.values():
+            if acc["tokens"]:
+                acc["cost_usd"] = None
+    return out
 
 
 def confusion_matrix(results: list[dict]) -> dict[str, dict[str, int]]:
@@ -121,6 +175,8 @@ def build_report(results: list[dict], model: str) -> dict:
         "avg_latency_ms": (
             round(sum(m["total_latency_ms"] for m in runs) / len(runs), 1) if runs else None
         ),
+        "latency": latency_stats(results),
+        "cost_by_node": cost_by_node(results),
         "results": results,
     }
 
@@ -146,10 +202,21 @@ def print_report(rep: dict) -> None:
     for e, row in cm.items():
         print(f"  {e:<10}" + "".join(f"{row[c]:>10}" for c in cols))
     cost = "n/a (unknown model price)" if rep["cost_usd"] is None else f"{rep['cost_usd']:.6f}"
+    lat = rep["latency"]
     print(
         f"\ntokens {rep['input_tokens']} in / {rep['output_tokens']} out | est. USD {cost}"
-        f" | avg latency {rep['avg_latency_ms']} ms/run\n"
+        f" | avg latency {rep['avg_latency_ms']} ms/run"
+        f" | p50 {lat['p50_ms']} ms | p95 {lat['p95_ms']} ms"
     )
+    print("\nper node      p50 ms    p95 ms    tokens        USD")
+    for node, c in rep["cost_by_node"].items():
+        ln = lat["nodes"].get(node, {})
+        usd = "n/a" if c["cost_usd"] is None else f"{c['cost_usd']:.6f}"
+        print(
+            f"  {node:<12}{ln.get('p50_ms', 0):>8.3f}{ln.get('p95_ms', 0):>10.3f}"
+            f"{c['tokens']:>10}{usd:>11}"
+        )
+    print()
 
 
 def _anthropic():

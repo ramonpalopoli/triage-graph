@@ -22,6 +22,7 @@ from triage_graph.checkpoint import open_checkpointer
 from triage_graph.graph import build_graph
 from triage_graph.llm import RuleBasedLLM
 from triage_graph.metrics import format_report, summarize
+from triage_graph.observability import tracer_from_env
 
 
 def _print_result(state: dict) -> None:
@@ -55,8 +56,16 @@ def main() -> int:
 
         llm = AnthropicLLM()
 
+    tracer = tracer_from_env()  # Langfuse only if LANGFUSE_PUBLIC_KEY/SECRET_KEY are set
+    try:
+        return _run(args, llm, tracer)
+    finally:
+        tracer.flush()
+
+
+def _run(args, llm, tracer) -> int:
     with open_checkpointer(args.checkpoint) as saver:
-        graph = build_graph(llm, checkpointer=saver)
+        graph = build_graph(llm, checkpointer=saver, tracer=tracer)
         thread_id = args.resume or args.thread_id or str(uuid.uuid4())
         cfg = {"configurable": {"thread_id": thread_id}}
 
@@ -68,7 +77,8 @@ def main() -> int:
             payload = snap.interrupts[0].value
             state = None
         else:
-            state = graph.invoke({"ticket_id": "tic_demo", "text": args.text, "audit": []}, cfg)
+            with tracer.run("triage", thread_id=thread_id, ticket_id="tic_demo"):
+                state = graph.invoke({"ticket_id": "tic_demo", "text": args.text, "audit": []}, cfg)
             payload = state["__interrupt__"][0].value if "__interrupt__" in state else None
 
         if payload is not None:
@@ -81,7 +91,8 @@ def main() -> int:
                 approved = args.approve == "yes"
             else:
                 approved = input("Approve? [y/N] ").strip().lower() == "y"
-            state = graph.invoke(Command(resume={"approved": approved, "note": "cli"}), cfg)
+            with tracer.run("triage.resume", thread_id=thread_id):
+                state = graph.invoke(Command(resume={"approved": approved, "note": "cli"}), cfg)
 
         _print_result(state)
     return 0

@@ -48,6 +48,9 @@ irreversible. This repository is a small, complete example of that pattern on La
   approve or reject them, with a constant-time bearer check and an API audit trail.
 - **Per-node observability.** Every audit event carries `latency_ms`; LLM nodes add tokens and an
   estimated cost, summarized at the end of each run.
+- **Langfuse tracing and experiments (optional).** One trace per run with a span per node and a
+  generation per LLM call; the golden set runs as a Langfuse dataset experiment scored per prompt
+  version. Self-hosted with Docker Compose; off unless the `LANGFUSE_*` keys are set.
 
 ## Quickstart
 
@@ -162,10 +165,70 @@ Run metrics
   total: 0.6 ms, 0 in / 0 out tokens, USD 0.000000
 ```
 
+## Observability with Langfuse
+
+Optional tracing and dataset experiments with [Langfuse](https://langfuse.com), self-hosted on your
+machine. It is **off unless `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set**: without
+them the graph uses a no-op tracer, never imports the SDK and never touches the network (tests and
+CI run that way). The Langfuse SDK (v5) needs Python 3.11+; on 3.10 the extra installs nothing and
+tracing stays off.
+
+```bash
+pip install -e ".[langfuse]"
+make langfuse-up          # docker compose -f docker-compose.langfuse.yml up -d → http://localhost:3000
+export LANGFUSE_BASE_URL=http://localhost:3000
+export LANGFUSE_PUBLIC_KEY=pk-lf-local-triage LANGFUSE_SECRET_KEY=sk-lf-local-triage
+make demo                 # the CLI and the approval API pick the tracer up from the environment
+```
+
+`docker-compose.langfuse.yml` is a trimmed copy of Langfuse's official compose file (web, worker,
+Postgres, ClickHouse, Redis, MinIO). Headless initialization creates the org, project, the local
+API keys above and a login on first start, so no cloud account and no UI setup. Every port is
+bound to `127.0.0.1` and every secret is a throwaway local default.
+
+**One run = one trace** (`observability.py`):
+
+```
+triage            span, session = thread id, metadata.prompt_version
+├─ classify       chain      └─ classify.llm  generation: model, tokens, estimated cost
+├─ retrieve       retriever
+├─ plan           chain      └─ plan.llm      generation: model, tokens, estimated cost
+├─ risk_check     guardrail
+└─ approve        span       "paused: awaiting human approval"
+```
+
+The resume after a human decision is a second trace (`triage.resume`) in the same session, so an
+approval given days later sits next to the run that asked for it. The approval interrupt is
+re-raised untouched and is not marked as an error; tracing only observes and cannot change
+routing (a test runs the same tickets with and without the tracer and compares paths). Costs come
+from the same price table as the audit trail; an unknown model sends no cost rather than a guess.
+Traces carry the ticket text and, after a decision, the approver note, which is why the stack is
+local.
+
+**Prompt versions.** The two prompt templates live in `graph.py`; `PROMPT_VERSION` is a hash of
+their text (`p-xxxxxxxx`), so any prompt edit gets a new label on every trace and experiment run.
+
+**Dataset experiment.** `evals/langfuse_experiment.py` (`make langfuse-evals`) upserts the 20
+golden scenarios into the dataset `triage-routing` (item id = scenario id) and runs them with
+tracing on, one run per `<model>@<prompt version>-<UTC time>`:
+
+- per item: `action_correct`, `pause_correct`, `scenario_pass`, `unsafe_write`
+- per run: precision/recall per route, p50/p95 latency (whole run and per node, nearest rank),
+  estimated USD per node and in total, scenarios passed, unsafe writes
+
+```bash
+make langfuse-evals                    # RuleBasedLLM: checks the pipeline, model numbers are 0
+make langfuse-evals ARGS=--anthropic   # Claude (needs ANTHROPIC_API_KEY)
+```
+
+The scoring is the same code as `run_evals.py`, which now also prints p50/p95 latency and
+tokens/cost per node. The tests exercise the real SDK offline: spans go to an in-memory
+OpenTelemetry exporter and experiments run with tracing disabled on local items.
+
 ## Tests and evals
 
 ```bash
-make test    # 43 tests (+1 Postgres test, skipped without TRIAGE_TEST_POSTGRES_URL)
+make test    # 54 tests (+1 Postgres test, skipped without TRIAGE_TEST_POSTGRES_URL)
 make evals   # 20-scenario routing golden set, offline, gates CI
 make evals ARGS=--anthropic        # same golden set through Claude (manual, needs a key)
 make evals ARGS=--compare          # A/B: RuleBasedLLM vs AnthropicLLM (manual, needs a key)

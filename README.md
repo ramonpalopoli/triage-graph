@@ -170,7 +170,8 @@ Run metrics
 Optional tracing and dataset experiments with [Langfuse](https://langfuse.com), self-hosted on your
 machine. It is **off unless `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set**: without
 them the graph uses a no-op tracer, never imports the SDK and never touches the network (tests and
-CI run that way).
+CI run that way). The Langfuse SDK (v5) needs Python 3.11+; on 3.10 the extra installs nothing and
+tracing stays off.
 
 ```bash
 pip install -e ".[langfuse]"

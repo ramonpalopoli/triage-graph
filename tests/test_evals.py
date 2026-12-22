@@ -61,3 +61,22 @@ def test_gate_exit_codes(monkeypatch, capsys):
     monkeypatch.setattr(run_evals, "RuleBasedLLM", AlwaysReply)
     assert run_evals.main([]) == 1
     assert "FAIL" in capsys.readouterr().out
+
+
+def test_nearest_rank_percentiles():
+    vals = [float(v) for v in range(1, 21)]  # 1..20
+    assert run_evals.percentile(vals, 50) == 10.0
+    assert run_evals.percentile(vals, 95) == 19.0
+    assert run_evals.percentile([3.0], 95) == 3.0
+    assert run_evals.percentile([], 50) is None
+
+
+def test_report_has_latency_percentiles_and_cost_per_node():
+    rep = run_evals.build_report(
+        run_evals.run_suite(RuleBasedLLM(), run_evals.load_scenarios()), "rule"
+    )
+    lat = rep["latency"]
+    assert lat["runs"] == rep["scenarios"]
+    assert lat["p95_ms"] >= lat["p50_ms"] >= 0
+    assert {"classify", "plan", "risk_check"} <= set(lat["nodes"])
+    assert rep["cost_by_node"]["plan"] == {"tokens": 0, "cost_usd": 0.0}

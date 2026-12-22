@@ -7,6 +7,7 @@ Environment:
     TRIAGE_CHECKPOINT_URL  memory | sqlite:///path.db | postgresql://...  (default: memory)
     TRIAGE_LLM             rule (default, offline) | anthropic
     TRIAGE_AUDIT_LOG       optional JSONL file for API audit events
+    LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_BASE_URL  optional tracing
 
 Security notes:
 - Fail-secure: without a configured token every protected route answers 503, never "open".
@@ -42,6 +43,7 @@ from pydantic import BaseModel, Field, StrictBool
 from triage_graph.checkpoint import open_checkpointer
 from triage_graph.graph import build_graph
 from triage_graph.metrics import summarize
+from triage_graph.observability import NoopTracer, tracer_from_env
 
 MIN_TOKEN_LEN = 24
 THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -142,6 +144,7 @@ def create_app(
     checkpointer=None,
     token: str | None = None,
     audit: AuditLog | None = None,
+    tracer=None,
 ) -> FastAPI:
     """Build the API. Tests inject `graph`/`checkpointer`; production reads the environment."""
     configured = token if token is not None else os.environ.get("TRIAGE_API_TOKEN", "")
@@ -153,14 +156,21 @@ def create_app(
         with ExitStack() as stack:
             if graph is None:
                 saver = checkpointer or stack.enter_context(open_checkpointer())
-                app.state.graph = build_graph(_default_llm(), checkpointer=saver)
+                app.state.tracer = tracer or tracer_from_env()
+                app.state.graph = build_graph(
+                    _default_llm(), checkpointer=saver, tracer=app.state.tracer
+                )
                 app.state.saver = saver
             else:
                 app.state.graph = graph
                 app.state.saver = checkpointer or graph.checkpointer
+                app.state.tracer = tracer or NoopTracer()
             if api_token is None:
                 log.error("TRIAGE_API_TOKEN missing or shorter than %d chars", MIN_TOKEN_LEN)
-            yield
+            try:
+                yield
+            finally:
+                app.state.tracer.flush()
 
     app = FastAPI(title="triage-graph approvals", version="0.2.0", lifespan=lifespan)
     app.state.audit = audit_log
@@ -202,7 +212,10 @@ def create_app(
         thread_id = uuid.uuid4().hex
         cfg = {"configurable": {"thread_id": thread_id}}
         try:
-            g.invoke({"ticket_id": req.ticket_id, "text": req.text, "audit": []}, cfg)
+            with request.app.state.tracer.run(
+                "triage", thread_id=thread_id, ticket_id=req.ticket_id, tags=["api"]
+            ):
+                g.invoke({"ticket_id": req.ticket_id, "text": req.text, "audit": []}, cfg)
         except Exception as exc:  # LLM/network/validation failure: no write happened
             audit_log.write(
                 "triage_failed",
@@ -267,7 +280,10 @@ def create_app(
                 raise HTTPException(status.HTTP_409_CONFLICT, "thread is not waiting for approval")
             note = f"{body.approver}: {body.note}"[:300]
             cfg = {"configurable": {"thread_id": thread_id}}
-            g.invoke(Command(resume={"approved": body.approved, "note": note}), cfg)
+            with request.app.state.tracer.run(
+                "triage.resume", thread_id=thread_id, tags=["api", "decision"]
+            ):
+                g.invoke(Command(resume={"approved": body.approved, "note": note}), cfg)
             after = _view(g, thread_id)
         audit_log.write(
             "decision",

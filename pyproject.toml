@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "Ramon Palopoli" }]
 keywords = [
   "langgraph", "ai-agent", "human-in-the-loop", "llm", "rag", "anthropic", "evals",
-  "fastapi", "checkpointing", "observability",
+  "fastapi", "checkpointing", "observability", "langfuse",
 ]
 dependencies = [
   "langgraph>=1.0",
@@ -25,6 +25,7 @@ anthropic = ["anthropic>=2.12"]
 sqlite = ["langgraph-checkpoint-sqlite>=2.0"]
 postgres = ["langgraph-checkpoint-postgres>=2.0", "psycopg[binary]>=3.1"]
 api = ["fastapi>=0.110", "uvicorn>=0.29"]
+langfuse = ["langfuse>=5.3,<6"]
 dev = [
   "pytest>=8",
   "ruff>=0.4",
@@ -32,6 +33,7 @@ dev = [
   "fastapi>=0.110",
   "httpx>=0.27",
   "anthropic>=2.12",  # offline adapter tests use its schema helper; no API calls
+  "langfuse>=5.3,<6",  # offline tracing tests: in-memory span exporter, no server
 ]
 
 [project.scripts]
